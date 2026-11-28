@@ -17,6 +17,19 @@ from warehouse.models import Location, Pallet, StockMovement
 User = get_user_model()
 
 
+def _seed_demo_for_tests():
+    env = {
+        "EVAL_ADMIN_USERNAME": "demo_admin",
+        "EVAL_ADMIN_PASSWORD": "AdminPass-123456",
+        "EVAL_AUDITOR_USERNAME": "demo_auditor",
+        "EVAL_AUDITOR_PASSWORD": "AuditorPass-123456",
+        "EVAL_TECHNICIAN_USERNAME": "demo_technician",
+        "EVAL_TECHNICIAN_PASSWORD": "TechPass-123456",
+    }
+    with patch.dict(os.environ, env, clear=True):
+        call_command("seed_demo", stdout=StringIO())
+
+
 class HealthEndpointTests(TestCase):
     def test_health_returns_200_without_authentication(self):
         response = self.client.get("/health/")
@@ -209,7 +222,6 @@ class SeedDemoTests(TestCase):
                 )
             )
 
-            # Second run: still 3 users, 25 locations, 5 pallets, 5 movements
             call_command("seed_demo", stdout=out)
             self.assertEqual(User.objects.count(), 3)
             self.assertEqual(Location.objects.count(), 25)
@@ -257,17 +269,7 @@ class SeedDemoTests(TestCase):
 class WarehouseReadApiTests(TestCase):
     def setUp(self):
         self.client = APIClient()
-        env = {
-            "EVAL_ADMIN_USERNAME": "demo_admin",
-            "EVAL_ADMIN_PASSWORD": "AdminPass-123456",
-            "EVAL_AUDITOR_USERNAME": "demo_auditor",
-            "EVAL_AUDITOR_PASSWORD": "AuditorPass-123456",
-            "EVAL_TECHNICIAN_USERNAME": "demo_technician",
-            "EVAL_TECHNICIAN_PASSWORD": "TechPass-123456",
-        }
-        with patch.dict(os.environ, env, clear=True):
-            call_command("seed_demo", stdout=StringIO())
-
+        _seed_demo_for_tests()
         self.admin = User.objects.get(username="demo_admin")
         self.auditor = User.objects.get(username="demo_auditor")
         self.tech = User.objects.get(username="demo_technician")
@@ -286,7 +288,6 @@ class WarehouseReadApiTests(TestCase):
     def test_locations_accessible_to_all_roles_and_avoids_n_plus_one(self):
         for user in (self.admin, self.auditor, self.tech):
             self._auth_as(user)
-            # 1 query for Token+User auth, 1 for Location list, 1 for IN_STOCK Pallets
             with self.assertNumQueries(3):
                 resp = self.client.get("/api/locations/")
             self.assertEqual(resp.status_code, status.HTTP_200_OK)
@@ -306,7 +307,10 @@ class WarehouseReadApiTests(TestCase):
             self.assertFalse(b2["is_transfer_point"])
             self.assertTrue(b2["occupied"])
             self.assertEqual(b2["pallet"]["pallet_number"], "PLT-1001")
-            self.assertEqual(set(b2["pallet"].keys()), {"id", "pallet_number", "product_name", "quantity"})
+            self.assertEqual(
+                set(b2["pallet"].keys()),
+                {"id", "pallet_number", "product_name", "quantity"},
+            )
 
     def test_unloaded_pallet_does_not_mark_location_occupied(self):
         pallet = Pallet.objects.get(pallet_number="PLT-1001")
@@ -341,3 +345,362 @@ class WarehouseReadApiTests(TestCase):
             missing.json(),
             {"code": "not_found", "message": "Pallet not found.", "fields": {}},
         )
+
+
+class LoadPalletApiTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        _seed_demo_for_tests()
+        self.admin = User.objects.get(username="demo_admin")
+        self.auditor = User.objects.get(username="demo_auditor")
+        self.tech = User.objects.get(username="demo_technician")
+
+    def _auth_as(self, user):
+        token, _ = Token.objects.get_or_create(user=user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+
+    def _payload(self, **overrides):
+        base = {
+            "pallet_number": "PLT-2001",
+            "barcode": "BC-2001",
+            "product_name": "Copper Coils",
+            "quantity": 25,
+            "destination": "B1",
+        }
+        base.update(overrides)
+        return base
+
+    def test_load_success_creates_pallet_and_movement(self):
+        self._auth_as(self.tech)
+        before_pallets = Pallet.objects.count()
+        before_moves = StockMovement.objects.count()
+
+        resp = self.client.post(
+            "/api/pallets/load/",
+            self._payload(
+                pallet_number="  PLT-2001  ",
+                barcode=" BC-2001 ",
+                product_name=" Copper Coils ",
+                destination=" B1 ",
+            ),
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        data = resp.json()
+        self.assertEqual(data["pallet_number"], "PLT-2001")
+        self.assertEqual(data["barcode"], "BC-2001")
+        self.assertEqual(data["product_name"], "Copper Coils")
+        self.assertEqual(data["quantity"], 25)
+        self.assertEqual(data["status"], Pallet.Status.IN_STOCK)
+        self.assertEqual(data["location"], "B1")
+        self.assertEqual(data["loaded_by"], "demo_technician")
+        self.assertIsNone(data["unloaded_at"])
+        self.assertIsNone(data["unloaded_by"])
+
+        self.assertEqual(Pallet.objects.count(), before_pallets + 1)
+        self.assertEqual(StockMovement.objects.count(), before_moves + 1)
+        move = StockMovement.objects.get(pallet_id=data["id"])
+        self.assertEqual(move.action, StockMovement.Action.LOAD)
+        self.assertEqual(move.from_location.code, "A1")
+        self.assertEqual(move.to_location.code, "B1")
+        self.assertEqual(move.performed_by, self.tech)
+
+        # Matches GET /api/pallets/{id}/
+        detail = self.client.get(f"/api/pallets/{data['id']}/")
+        self.assertEqual(detail.json(), data)
+
+    def test_load_permissions_401_and_403(self):
+        self.client.credentials()
+        unauth = self.client.post("/api/pallets/load/", self._payload(), format="json")
+        self.assertEqual(unauth.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        self._auth_as(self.auditor)
+        forbidden = self.client.post("/api/pallets/load/", self._payload(), format="json")
+        self.assertEqual(forbidden.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(set(forbidden.json().keys()), {"code", "message", "fields"})
+
+    def test_load_rejects_transfer_point_and_unknown_location(self):
+        self._auth_as(self.tech)
+
+        a1_resp = self.client.post(
+            "/api/pallets/load/", self._payload(destination="A1"), format="json"
+        )
+        self.assertEqual(a1_resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(a1_resp.json()["code"], "transfer_point_not_allowed")
+
+        unknown_resp = self.client.post(
+            "/api/pallets/load/", self._payload(destination="Z9"), format="json"
+        )
+        self.assertEqual(unknown_resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(unknown_resp.json()["code"], "unknown_location")
+
+    def test_load_rejects_occupied_and_duplicate_in_stock_with_409(self):
+        self._auth_as(self.tech)
+
+        # B2 is already occupied by seeded PLT-1001
+        occ = self.client.post(
+            "/api/pallets/load/", self._payload(destination="B2"), format="json"
+        )
+        self.assertEqual(occ.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(occ.json()["code"], "location_occupied")
+
+        dup_num = self.client.post(
+            "/api/pallets/load/",
+            self._payload(pallet_number="PLT-1001", destination="B1"),
+            format="json",
+        )
+        self.assertEqual(dup_num.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(dup_num.json()["code"], "duplicate_pallet_number")
+
+        dup_bc = self.client.post(
+            "/api/pallets/load/",
+            self._payload(barcode="BC-1001", destination="B1"),
+            format="json",
+        )
+        self.assertEqual(dup_bc.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(dup_bc.json()["code"], "duplicate_barcode")
+
+    def test_load_validation_rejects_invalid_inputs_with_400(self):
+        self._auth_as(self.tech)
+        invalid_cases = [
+            ("pallet_number", "   "),
+            ("pallet_number", "AB"),
+            ("pallet_number", "P" * 31),
+            ("barcode", "  "),
+            ("barcode", "12"),
+            ("barcode", "B" * 65),
+            ("product_name", "   "),
+            ("product_name", "X" * 101),
+            ("destination", "  "),
+            ("quantity", 0),
+            ("quantity", -3),
+            ("quantity", 10001),
+            ("quantity", 2.5),
+            ("quantity", "10"),
+            ("quantity", True),
+            ("quantity", False),
+        ]
+        for field_name, bad_value in invalid_cases:
+            with self.subTest(field=field_name, value=bad_value):
+                resp = self.client.post(
+                    "/api/pallets/load/",
+                    self._payload(**{field_name: bad_value}),
+                    format="json",
+                )
+                self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+                body = resp.json()
+                self.assertEqual(body["code"], "validation_error")
+                self.assertIn(field_name, body["fields"])
+
+    def test_load_allows_reusing_unloaded_pallet_number_and_is_case_sensitive(self):
+        pallet = Pallet.objects.get(pallet_number="PLT-1001")
+        pallet.status = Pallet.Status.UNLOADED
+        pallet.location = None
+        pallet.unloaded_at = timezone.now()
+        pallet.unloaded_by = self.tech
+        pallet.save()
+
+        self._auth_as(self.admin)
+        reused = self.client.post(
+            "/api/pallets/load/",
+            self._payload(
+                pallet_number="PLT-1001",
+                barcode="BC-1001",
+                destination="B1",
+            ),
+            format="json",
+        )
+        self.assertEqual(reused.status_code, status.HTTP_201_CREATED)
+
+        # Case-sensitive: plt-1001 is distinct from PLT-1001
+        lowercase = self.client.post(
+            "/api/pallets/load/",
+            self._payload(
+                pallet_number="plt-1001",
+                barcode="bc-1001",
+                destination="B2",
+            ),
+            format="json",
+        )
+        self.assertEqual(lowercase.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(lowercase.json()["pallet_number"], "plt-1001")
+
+    def test_race_bypassing_fast_path_hits_db_constraint_and_returns_clean_409(self):
+        self._auth_as(self.tech)
+        before_pallets = Pallet.objects.count()
+
+        with patch("warehouse.services._check_load_fast_path", return_value=None):
+            resp = self.client.post(
+                "/api/pallets/load/",
+                self._payload(destination="B2"),
+                format="json",
+            )
+
+        self.assertEqual(resp.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(resp.json()["code"], "location_occupied")
+        self.assertEqual(Pallet.objects.count(), before_pallets)
+
+    def test_atomicity_rolls_back_pallet_if_movement_creation_fails(self):
+        self._auth_as(self.tech)
+        before_pallets = Pallet.objects.count()
+        before_moves = StockMovement.objects.count()
+
+        with patch(
+            "warehouse.services.StockMovement.objects.create",
+            side_effect=RuntimeError("simulated crash"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    "/api/pallets/load/",
+                    self._payload(destination="B1"),
+                    format="json",
+                )
+
+        self.assertEqual(Pallet.objects.count(), before_pallets)
+        self.assertEqual(StockMovement.objects.count(), before_moves)
+
+
+class UnloadPalletApiTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        _seed_demo_for_tests()
+        self.admin = User.objects.get(username="demo_admin")
+        self.auditor = User.objects.get(username="demo_auditor")
+        self.tech = User.objects.get(username="demo_technician")
+        self.pallet = Pallet.objects.get(pallet_number="PLT-1001")
+
+    def _auth_as(self, user):
+        token, _ = Token.objects.get_or_create(user=user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+
+    def test_unload_success_updates_pallet_writes_movement_and_frees_location(self):
+        self._auth_as(self.tech)
+        before_moves = StockMovement.objects.count()
+
+        resp = self.client.post(
+            f"/api/pallets/{self.pallet.id}/unload/",
+            {"location": "B2"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        data = resp.json()
+        self.assertEqual(data["status"], Pallet.Status.UNLOADED)
+        self.assertIsNone(data["location"])
+        self.assertIsNotNone(data["unloaded_at"])
+        self.assertEqual(data["unloaded_by"], "demo_technician")
+
+        self.assertEqual(StockMovement.objects.count(), before_moves + 1)
+        move = StockMovement.objects.order_by("-id").first()
+        self.assertEqual(move.action, StockMovement.Action.UNLOAD)
+        self.assertEqual(move.from_location.code, "B2")
+        self.assertEqual(move.to_location.code, "A1")
+        self.assertEqual(move.performed_by, self.tech)
+
+        locations = self.client.get("/api/locations/").json()
+        b2 = next(cell for cell in locations if cell["code"] == "B2")
+        self.assertFalse(b2["occupied"])
+        self.assertIsNone(b2["pallet"])
+
+        # Same location can be loaded again after unloading
+        reload_resp = self.client.post(
+            "/api/pallets/load/",
+            {
+                "pallet_number": "PLT-NEW",
+                "barcode": "BC-NEW",
+                "product_name": "Replacement Item",
+                "quantity": 10,
+                "destination": "B2",
+            },
+            format="json",
+        )
+        self.assertEqual(reload_resp.status_code, status.HTTP_201_CREATED)
+
+    def test_unload_permissions_401_403_and_invalid_inputs_400_404(self):
+        self.client.credentials()
+        unauth = self.client.post(
+            f"/api/pallets/{self.pallet.id}/unload/", {"location": "B2"}, format="json"
+        )
+        self.assertEqual(unauth.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        self._auth_as(self.auditor)
+        forbidden = self.client.post(
+            f"/api/pallets/{self.pallet.id}/unload/", {"location": "B2"}, format="json"
+        )
+        self.assertEqual(forbidden.status_code, status.HTTP_403_FORBIDDEN)
+
+        self._auth_as(self.tech)
+        a1_resp = self.client.post(
+            f"/api/pallets/{self.pallet.id}/unload/", {"location": "A1"}, format="json"
+        )
+        self.assertEqual(a1_resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(a1_resp.json()["code"], "transfer_point_not_allowed")
+
+        unknown_loc = self.client.post(
+            f"/api/pallets/{self.pallet.id}/unload/", {"location": "Z9"}, format="json"
+        )
+        self.assertEqual(unknown_loc.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(unknown_loc.json()["code"], "unknown_location")
+
+        missing_pallet = self.client.post(
+            "/api/pallets/999999/unload/", {"location": "B2"}, format="json"
+        )
+        self.assertEqual(missing_pallet.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(missing_pallet.json()["code"], "not_found")
+
+    def test_unload_twice_returns_409_already_unloaded(self):
+        self._auth_as(self.tech)
+        first = self.client.post(
+            f"/api/pallets/{self.pallet.id}/unload/", {"location": "B2"}, format="json"
+        )
+        self.assertEqual(first.status_code, status.HTTP_200_OK)
+
+        second = self.client.post(
+            f"/api/pallets/{self.pallet.id}/unload/", {"location": "B2"}, format="json"
+        )
+        self.assertEqual(second.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(second.json()["code"], "already_unloaded")
+
+    def test_unload_stale_location_returns_409_and_keeps_pallet_in_stock(self):
+        self._auth_as(self.tech)
+        before_moves = StockMovement.objects.count()
+
+        # self.pallet is at B2, stale request claims C1 (free)
+        resp = self.client.post(
+            f"/api/pallets/{self.pallet.id}/unload/", {"location": "C1"}, format="json"
+        )
+        self.assertEqual(resp.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(resp.json()["code"], "pallet_not_at_location")
+
+        self.pallet.refresh_from_db()
+        self.assertEqual(self.pallet.status, Pallet.Status.IN_STOCK)
+        self.assertEqual(self.pallet.location.code, "B2")
+        self.assertEqual(StockMovement.objects.count(), before_moves)
+
+    def test_unload_when_location_holds_different_pallet_returns_409(self):
+        self._auth_as(self.tech)
+        self.client.post(
+            f"/api/pallets/{self.pallet.id}/unload/", {"location": "B2"}, format="json"
+        )
+        replacement = self.client.post(
+            "/api/pallets/load/",
+            {
+                "pallet_number": "PLT-REPLACE",
+                "barcode": "BC-REPLACE",
+                "product_name": "New Crate",
+                "quantity": 15,
+                "destination": "B2",
+            },
+            format="json",
+        ).json()
+
+        before_moves = StockMovement.objects.count()
+        stale = self.client.post(
+            f"/api/pallets/{self.pallet.id}/unload/", {"location": "B2"}, format="json"
+        )
+        self.assertEqual(stale.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(stale.json()["code"], "location_holds_other_pallet")
+
+        replacement_obj = Pallet.objects.get(id=replacement["id"])
+        self.assertEqual(replacement_obj.status, Pallet.Status.IN_STOCK)
+        self.assertEqual(replacement_obj.location.code, "B2")
+        self.assertEqual(StockMovement.objects.count(), before_moves)

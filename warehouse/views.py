@@ -4,10 +4,17 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from accounts.permissions import IsTechnicianOrAdmin
 from config.errors import error_response
 
 from .models import Location, Pallet
-from .serializers import PalletDetailSerializer, PalletSummarySerializer
+from .serializers import (
+    LoadPalletSerializer,
+    PalletDetailSerializer,
+    PalletSummarySerializer,
+    UnloadPalletSerializer,
+)
+from .services import ServiceError, load_pallet, unload_pallet
 
 
 class HealthView(APIView):
@@ -75,3 +82,65 @@ class PalletDetailView(APIView):
                 status_code=status.HTTP_404_NOT_FOUND,
             )
         return Response(PalletDetailSerializer(pallet).data, status=status.HTTP_200_OK)
+
+
+class PalletLoadView(APIView):
+    """Load a pallet at A1 and transfer it to a free storage location."""
+
+    permission_classes = [IsTechnicianOrAdmin]
+
+    def post(self, request):
+        serializer = LoadPalletSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        try:
+            pallet = load_pallet(
+                user=request.user,
+                pallet_number=data["pallet_number"],
+                barcode=data["barcode"],
+                product_name=data["product_name"],
+                quantity=data["quantity"],
+                destination_code=data["destination"],
+            )
+        except ServiceError as err:
+            return error_response(
+                code=err.code,
+                message=err.message,
+                status_code=err.status_code,
+                fields=err.fields,
+            )
+
+        return Response(
+            PalletDetailSerializer(pallet).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class PalletUnloadView(APIView):
+    """Unload a pallet from the seen location back to A1 and remove it from stock."""
+
+    permission_classes = [IsTechnicianOrAdmin]
+
+    def post(self, request, pallet_id: int):
+        serializer = UnloadPalletSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            pallet = unload_pallet(
+                user=request.user,
+                pallet_id=pallet_id,
+                location_code=serializer.validated_data["location"],
+            )
+        except ServiceError as err:
+            return error_response(
+                code=err.code,
+                message=err.message,
+                status_code=err.status_code,
+                fields=err.fields,
+            )
+
+        return Response(
+            PalletDetailSerializer(pallet).data,
+            status=status.HTTP_200_OK,
+        )
