@@ -38,4 +38,4 @@ python manage.py runserver 127.0.0.1:8000 --noreload
 
 `evaluation.json` configures evaluator environment variables (`DJANGO_ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`), `ready_path` (`/health/`), and `setup_commands` (`python manage.py seed_demo`).
 
-> **Pending note:** `python manage.py seed_demo` currently seeds the three demo users from `EVAL_*` variables; seeding locations, shuttle, history, and sample pallets will be added in later tickets.
+> **Pending note:** `python manage.py seed_demo` currently seeds the three demo users from `EVAL_*` variables, all 25 locations (`A1`–`E5`), and 5 initial sample pallets (only when the pallet table is empty); shuttle and 7-day history seeding will be added in later tickets.

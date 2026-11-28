@@ -7,6 +7,7 @@ from warehouse.views import HealthView
 urlpatterns = [
     path("health/", HealthView.as_view(), name="health"),
     path("api/auth/", include("accounts.urls")),
+    path("api/", include("warehouse.urls")),
 ]
 
 if settings.DEBUG:
