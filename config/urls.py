@@ -1,11 +1,12 @@
 from django.conf import settings
 from django.contrib import admin
-from django.urls import path
+from django.urls import include, path
 
 from warehouse.views import HealthView
 
 urlpatterns = [
     path("health/", HealthView.as_view(), name="health"),
+    path("api/auth/", include("accounts.urls")),
 ]
 
 if settings.DEBUG:
