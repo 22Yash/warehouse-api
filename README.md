@@ -89,3 +89,12 @@ python manage.py runserver 127.0.0.1:8000 --noreload
 ## Evaluator Configuration (`evaluation.json`)
 
 `evaluation.json` configures evaluator environment variables (`DJANGO_ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`), `ready_path` (`/health/`), and `setup_commands` (`python manage.py seed_demo`).
+
+
+## Hosted deployment
+
+- API: https://warehouse-api-yash.onrender.com (Render free web service)
+- Database: Neon free Postgres (hosted); SQLite is used locally via `SQLITE_PATH`.
+- Free-tier cold start: the first request after about 15 minutes idle can take up to about a minute while the service wakes up. Retry or wait; `/health/` shows `{"status":"ok"}` when ready.
+- The hosted database was migrated and seeded once from a developer machine with `seed_demo`; hosted demo passwords are supplied only in the submission form.
+- Local vs hosted: see `DESIGN.md` in the UI repository.
