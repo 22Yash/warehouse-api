@@ -13,7 +13,10 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
-    value = os.environ.get(name)
+    return parse_env_bool(os.environ.get(name), default=default)
+
+
+def parse_env_bool(value: str | None, default: bool = False) -> bool:
     if value is None:
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
@@ -47,6 +50,13 @@ def build_databases(environ: Mapping[str, str], base_dir: Path) -> dict:
     }
 
 
+def build_proxy_ssl_header(environ: Mapping[str, str]) -> tuple[str, str] | None:
+    """Trust X-Forwarded-Proto=https only when TRUST_PROXY_SSL is enabled."""
+    if parse_env_bool(environ.get("TRUST_PROXY_SSL"), default=False):
+        return ("HTTP_X_FORWARDED_PROTO", "https")
+    return None
+
+
 # Fallback avoids breaking local migrate/setup commands when SECRET_KEY is not set;
 # always set a stable SECRET_KEY in hosted production.
 SECRET_KEY = os.environ.get("SECRET_KEY") or get_random_secret_key()
@@ -56,6 +66,8 @@ DEBUG = _env_bool("DEBUG", default=False)
 ALLOWED_HOSTS = _env_list("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost")
 
 CORS_ALLOWED_ORIGINS = _env_list("CORS_ALLOWED_ORIGINS", "")
+
+SECURE_PROXY_SSL_HEADER = build_proxy_ssl_header(os.environ)
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -136,6 +148,9 @@ REST_FRAMEWORK = {
     ],
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
+    ],
+    "DEFAULT_RENDERER_CLASSES": [
+        "rest_framework.renderers.JSONRenderer",
     ],
     "EXCEPTION_HANDLER": "config.errors.custom_exception_handler",
 }

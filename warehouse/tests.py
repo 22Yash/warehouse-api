@@ -5,17 +5,18 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import IntegrityError, transaction
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
-from config.settings import build_databases
+from config.settings import build_databases, build_proxy_ssl_header
 from warehouse.models import DailyOccupancy, Location, Pallet, Shuttle, StockMovement
 
 User = get_user_model()
@@ -736,6 +737,43 @@ class DatabaseSettingsTests(SimpleTestCase):
             )
             self.assertEqual(pg_cfg["default"]["NAME"], "wms")
             self.assertEqual(pg_cfg["default"]["HOST"], "db.example")
+            self.assertEqual(pg_cfg["default"].get("OPTIONS", {}), {})
+
+            neon_cfg = build_databases(
+                {
+                    "DATABASE_URL": "postgresql://demo:secret@ep-test.neon.tech/neondb?sslmode=require"
+                },
+                base_dir,
+            )
+            self.assertEqual(
+                neon_cfg["default"]["OPTIONS"], {"sslmode": "require"}
+            )
+
+
+class ProxyAndRendererSettingsTests(SimpleTestCase):
+    def test_proxy_ssl_header_controlled_by_env_and_ssl_redirect_not_forced(self):
+        self.assertIsNone(build_proxy_ssl_header({}))
+        self.assertIsNone(build_proxy_ssl_header({"TRUST_PROXY_SSL": "false"}))
+        self.assertEqual(
+            build_proxy_ssl_header({"TRUST_PROXY_SSL": "true"}),
+            ("HTTP_X_FORWARDED_PROTO", "https"),
+        )
+        self.assertFalse(getattr(settings, "SECURE_SSL_REDIRECT", False))
+
+    def test_drf_uses_json_renderer_only(self):
+        self.assertEqual(
+            settings.REST_FRAMEWORK["DEFAULT_RENDERER_CLASSES"],
+            ["rest_framework.renderers.JSONRenderer"],
+        )
+
+
+class ProductionHealthCheckTests(TestCase):
+    @override_settings(DEBUG=False)
+    def test_health_returns_json_with_debug_false_and_no_static_files(self):
+        resp = self.client.get("/health/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp["Content-Type"], "application/json")
+        self.assertEqual(resp.json(), {"status": "ok"})
 
 
 class ShuttleTests(TestCase):
