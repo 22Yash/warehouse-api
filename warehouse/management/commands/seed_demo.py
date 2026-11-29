@@ -1,10 +1,12 @@
 import os
+from datetime import timedelta
 
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
+from django.utils import timezone
 
-from warehouse.models import Location, Pallet, StockMovement
+from warehouse.models import DailyOccupancy, Location, Pallet, Shuttle, StockMovement
 
 User = get_user_model()
 
@@ -25,9 +27,12 @@ SAMPLE_PALLETS = (
     ("PLT-1005", "BC-1005", "Control Harnesses", 18, "A3"),
 )
 
+# Deterministic occupied counts for 6 days before today, ending close to 5 sample pallets.
+SAMPLE_HISTORY_OCCUPIED = (2, 4, 3, 6, 5, 4)
+
 
 class Command(BaseCommand):
-    help = "Idempotently seed demo accounts, 25 locations, and initial sample pallets."
+    help = "Idempotently seed demo accounts, locations, shuttle, history, and initial pallets."
 
     def handle(self, *args, **options):
         credentials: list[tuple[str, str, str]] = []
@@ -81,7 +86,13 @@ class Command(BaseCommand):
             if not Pallet.objects.exists():
                 technician = seeded_users[User.Role.TECHNICIAN]
                 transfer_point = locations_by_code["A1"]
-                for pallet_number, barcode, product_name, quantity, dest_code in SAMPLE_PALLETS:
+                for (
+                    pallet_number,
+                    barcode,
+                    product_name,
+                    quantity,
+                    dest_code,
+                ) in SAMPLE_PALLETS:
                     dest = locations_by_code[dest_code]
                     pallet = Pallet.objects.create(
                         pallet_number=pallet_number,
@@ -101,6 +112,26 @@ class Command(BaseCommand):
                     )
                 self.stdout.write(f"Seeded {len(SAMPLE_PALLETS)} sample pallets.")
 
-        # TODO: Later tickets will add idempotent seeding for:
-        # - 1 Shuttle row (WMS-050)
-        # - 6 prior DailyOccupancy sample history rows (WMS-060)
+            Shuttle.objects.update_or_create(
+                identifier="SHUTTLE-01",
+                defaults={
+                    "status": Shuttle.Status.IDLE,
+                    "battery_percent": 87,
+                },
+            )
+            self.stdout.write("Ensured shuttle SHUTTLE-01.")
+
+            capacity = Location.objects.filter(is_transfer_point=False).count()
+            today = timezone.localdate()
+            for days_ago, occupied in zip(
+                range(6, 0, -1), SAMPLE_HISTORY_OCCUPIED, strict=True
+            ):
+                snapshot_date = today - timedelta(days=days_ago)
+                DailyOccupancy.objects.update_or_create(
+                    date=snapshot_date,
+                    defaults={
+                        "occupied": min(occupied, capacity),
+                        "capacity": capacity,
+                    },
+                )
+            self.stdout.write("Ensured 6-day historical occupancy snapshots.")

@@ -1,18 +1,22 @@
 import os
+import tempfile
+from datetime import datetime, time, timedelta
 from io import StringIO
+from pathlib import Path
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import IntegrityError, transaction
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
-from warehouse.models import Location, Pallet, StockMovement
+from config.settings import build_databases
+from warehouse.models import DailyOccupancy, Location, Pallet, Shuttle, StockMovement
 
 User = get_user_model()
 
@@ -704,3 +708,256 @@ class UnloadPalletApiTests(TestCase):
         self.assertEqual(replacement_obj.status, Pallet.Status.IN_STOCK)
         self.assertEqual(replacement_obj.location.code, "B2")
         self.assertEqual(StockMovement.objects.count(), before_moves)
+
+
+class DatabaseSettingsTests(SimpleTestCase):
+    def test_build_databases_selects_sqlite_or_postgres_from_env(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_dir = Path(tmpdir)
+            sqlite_cfg = build_databases({}, base_dir)
+            self.assertEqual(
+                sqlite_cfg["default"]["ENGINE"], "django.db.backends.sqlite3"
+            )
+            self.assertEqual(sqlite_cfg["default"]["NAME"], base_dir / "db.sqlite3")
+
+            nested_sqlite = base_dir / "nested" / "eval.sqlite3"
+            custom_sqlite = build_databases(
+                {"SQLITE_PATH": str(nested_sqlite)}, base_dir
+            )
+            self.assertEqual(custom_sqlite["default"]["NAME"], nested_sqlite)
+            self.assertTrue(nested_sqlite.parent.exists())
+
+            pg_cfg = build_databases(
+                {"DATABASE_URL": "postgresql://demo:secret@db.example:5432/wms"},
+                base_dir,
+            )
+            self.assertEqual(
+                pg_cfg["default"]["ENGINE"], "django.db.backends.postgresql"
+            )
+            self.assertEqual(pg_cfg["default"]["NAME"], "wms")
+            self.assertEqual(pg_cfg["default"]["HOST"], "db.example")
+
+
+class ShuttleTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        _seed_demo_for_tests()
+        self.admin = User.objects.get(username="demo_admin")
+        self.auditor = User.objects.get(username="demo_auditor")
+        self.tech = User.objects.get(username="demo_technician")
+
+    def _auth_as(self, user):
+        token, _ = Token.objects.get_or_create(user=user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+
+    def test_shuttle_battery_check_constraint_rejects_out_of_range(self):
+        for bad_battery in (-1, 150):
+            with self.subTest(battery=bad_battery):
+                with self.assertRaises(IntegrityError):
+                    with transaction.atomic():
+                        Shuttle.objects.create(
+                            identifier=f"BAD-{bad_battery}",
+                            status=Shuttle.Status.IDLE,
+                            battery_percent=bad_battery,
+                        )
+
+    def test_seed_demo_twice_leaves_one_shuttle(self):
+        self.assertEqual(Shuttle.objects.count(), 1)
+        _seed_demo_for_tests()
+        self.assertEqual(Shuttle.objects.count(), 1)
+        self.assertEqual(Shuttle.objects.first().identifier, "SHUTTLE-01")
+
+    def test_shuttles_endpoint_auth_roles_and_read_only_405(self):
+        self.client.credentials()
+        self.assertEqual(self.client.get("/api/shuttles/").status_code, 401)
+
+        for user in (self.admin, self.auditor, self.tech):
+            self._auth_as(user)
+            resp = self.client.get("/api/shuttles/")
+            self.assertEqual(resp.status_code, 200)
+            data = resp.json()
+            self.assertEqual(len(data), 1)
+            self.assertEqual(data[0]["identifier"], "SHUTTLE-01")
+
+        self._auth_as(self.admin)
+        for method in ("post", "put", "patch", "delete"):
+            resp = getattr(self.client, method)("/api/shuttles/", {}, format="json")
+            self.assertEqual(resp.status_code, 405)
+            self.assertEqual(set(resp.json().keys()), {"code", "message", "fields"})
+
+
+class DashboardApiTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        _seed_demo_for_tests()
+        self.admin = User.objects.get(username="demo_admin")
+        self.auditor = User.objects.get(username="demo_auditor")
+        self.tech = User.objects.get(username="demo_technician")
+
+    def _auth_as(self, user):
+        token, _ = Token.objects.get_or_create(user=user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+
+    def test_daily_occupancy_constraint_and_idempotent_seed(self):
+        self.assertEqual(DailyOccupancy.objects.count(), 6)
+        _seed_demo_for_tests()
+        self.assertEqual(DailyOccupancy.objects.count(), 6)
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                DailyOccupancy.objects.create(
+                    date=timezone.localdate() + timedelta(days=5),
+                    occupied=-1,
+                    capacity=24,
+                )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                DailyOccupancy.objects.create(
+                    date=timezone.localdate() + timedelta(days=6),
+                    occupied=25,
+                    capacity=24,
+                )
+
+    def test_dashboard_permissions_401_403_200(self):
+        endpoints = (
+            "/api/dashboard/history/",
+            "/api/dashboard/summary/",
+            "/api/dashboard/pallets/",
+            "/api/dashboard/activity/",
+        )
+        self.client.credentials()
+        for url in endpoints:
+            self.assertEqual(self.client.get(url).status_code, 401)
+
+        self._auth_as(self.tech)
+        for url in endpoints:
+            self.assertEqual(self.client.get(url).status_code, 403)
+
+        for allowed in (self.auditor, self.admin):
+            self._auth_as(allowed)
+            for url in endpoints:
+                self.assertEqual(self.client.get(url).status_code, 200)
+
+    def test_dashboard_summary_history_sync_and_load_increment(self):
+        self._auth_as(self.auditor)
+        summary = self.client.get("/api/dashboard/summary/").json()
+        history = self.client.get("/api/dashboard/history/").json()
+
+        self.assertEqual(len(history), 7)
+        self.assertEqual(history[-1]["date"], timezone.localdate().isoformat())
+        self.assertEqual(history[-1]["source"], "live")
+        self.assertEqual(history[-1]["occupied"], summary["occupied"])
+        self.assertEqual(summary["capacity"], 24)
+        self.assertEqual(summary["occupied"], 5)
+        self.assertEqual(summary["free"], 19)
+        self.assertEqual(summary["oldest_pallet"]["pallet_number"], "PLT-1001")
+
+        # Load one more pallet as technician and confirm live history & summary increment
+        self._auth_as(self.tech)
+        load_resp = self.client.post(
+            "/api/pallets/load/",
+            {
+                "pallet_number": "PLT-DASH-1",
+                "barcode": "BC-DASH-1",
+                "product_name": "Dashboard Test",
+                "quantity": 7,
+                "destination": "B1",
+            },
+            format="json",
+        )
+        self.assertEqual(load_resp.status_code, 201)
+
+        self._auth_as(self.auditor)
+        summary_after = self.client.get("/api/dashboard/summary/").json()
+        history_after = self.client.get("/api/dashboard/history/").json()
+        self.assertEqual(summary_after["occupied"], summary["occupied"] + 1)
+        self.assertEqual(history_after[-1]["occupied"], history[-1]["occupied"] + 1)
+
+    def test_history_computes_unseeded_past_day_at_asia_kolkata_end_of_day(self):
+        tz = timezone.get_current_timezone()
+        today = timezone.localdate()
+        target_day = today - timedelta(days=2)
+        next_day = today - timedelta(days=1)
+
+        # Remove seeded snapshot for target_day so fallback computation runs
+        DailyOccupancy.objects.filter(date=target_day).delete()
+        # Clear seeded pallets so timestamps are controlled deterministically
+        StockMovement.objects.all().delete()
+        Pallet.objects.all().delete()
+
+        # Loaded at 23:30 Asia/Kolkata on target_day, still in stock -> counted
+        Pallet.objects.create(
+            pallet_number="PLT-2330",
+            barcode="BC-2330",
+            product_name="Late Load",
+            quantity=5,
+            status=Pallet.Status.UNLOADED,
+            location=None,
+            loaded_at=timezone.make_aware(datetime.combine(target_day, time(23, 30)), tz),
+            loaded_by=self.tech,
+            unloaded_at=timezone.make_aware(datetime.combine(next_day, time(9, 0)), tz),
+            unloaded_by=self.tech,
+        )
+        # Loaded and unloaded on target_day -> NOT counted at end of target_day
+        Pallet.objects.create(
+            pallet_number="PLT-SAMEDAY",
+            barcode="BC-SAMEDAY",
+            product_name="Same Day",
+            quantity=3,
+            status=Pallet.Status.UNLOADED,
+            location=None,
+            loaded_at=timezone.make_aware(datetime.combine(target_day, time(10, 0)), tz),
+            loaded_by=self.tech,
+            unloaded_at=timezone.make_aware(datetime.combine(target_day, time(18, 0)), tz),
+            unloaded_by=self.tech,
+        )
+        # Loaded after target_day (00:05 on next_day) -> NOT counted on target_day
+        b1 = Location.objects.get(code="B1")
+        Pallet.objects.create(
+            pallet_number="PLT-NEXTDAY",
+            barcode="BC-NEXTDAY",
+            product_name="Next Day",
+            quantity=4,
+            status=Pallet.Status.IN_STOCK,
+            location=b1,
+            loaded_at=timezone.make_aware(datetime.combine(next_day, time(0, 5)), tz),
+            loaded_by=self.tech,
+        )
+
+        self._auth_as(self.auditor)
+        history = self.client.get("/api/dashboard/history/").json()
+        point = next(p for p in history if p["date"] == target_day.isoformat())
+        self.assertEqual(point["source"], "computed")
+        self.assertEqual(point["occupied"], 1)
+        self.assertEqual(point["free"], 23)
+
+    def test_dashboard_pallets_no_n_plus_one_and_activity_last_10(self):
+        self._auth_as(self.auditor)
+        with self.assertNumQueries(2):
+            pallets_resp = self.client.get("/api/dashboard/pallets/")
+        self.assertEqual(pallets_resp.status_code, 200)
+        self.assertEqual(len(pallets_resp.json()), 5)
+
+        # Create extra movements so total > 10 (5 seeded + 7 loaded = 12)
+        self._auth_as(self.tech)
+        for idx, dest in enumerate(("B1", "C1", "D1" if False else "A2", "B3", "C2", "D2", "E2"), start=1):
+            resp = self.client.post(
+                "/api/pallets/load/",
+                {
+                    "pallet_number": f"PLT-ACT-{idx}",
+                    "barcode": f"BC-ACT-{idx}",
+                    "product_name": f"Activity {idx}",
+                    "quantity": idx,
+                    "destination": dest,
+                },
+                format="json",
+            )
+            self.assertEqual(resp.status_code, 201)
+
+        self._auth_as(self.auditor)
+        activity_resp = self.client.get("/api/dashboard/activity/")
+        self.assertEqual(activity_resp.status_code, 200)
+        activity = activity_resp.json()
+        self.assertEqual(len(activity), 10)
+        self.assertEqual(activity[0]["pallet_number"], "PLT-ACT-7")

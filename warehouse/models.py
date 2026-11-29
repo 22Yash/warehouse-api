@@ -131,3 +131,65 @@ class StockMovement(models.Model):
 
     def __str__(self) -> str:
         return f"{self.action} {self.pallet.pallet_number}: {self.from_location} -> {self.to_location}"
+
+
+class ShuttleStatus(models.TextChoices):
+    IDLE = "IDLE", "Idle"
+    MOVING = "MOVING", "Moving"
+    CHARGING = "CHARGING", "Charging"
+    FAULT = "FAULT", "Fault"
+
+
+class Shuttle(models.Model):
+    """Read-only shuttle status record backed by the database."""
+
+    Status = ShuttleStatus
+
+    identifier = models.CharField(max_length=32, unique=True)
+    status = models.CharField(
+        max_length=16,
+        choices=ShuttleStatus.choices,
+        default=ShuttleStatus.IDLE,
+    )
+    battery_percent = models.IntegerField()
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["identifier"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(battery_percent__gte=0, battery_percent__lte=100),
+                name="chk_shuttle_battery_0_100",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(status__in=ShuttleStatus.values),
+                name="chk_shuttle_valid_status",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.identifier} ({self.status}, {self.battery_percent}%)"
+
+
+class DailyOccupancy(models.Model):
+    """Seeded end-of-day occupancy snapshots for past days."""
+
+    date = models.DateField(unique=True)
+    occupied = models.IntegerField()
+    capacity = models.IntegerField()
+
+    class Meta:
+        ordering = ["date"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    occupied__gte=0,
+                    capacity__gte=0,
+                    occupied__lte=models.F("capacity"),
+                ),
+                name="chk_daily_occupancy_bounds",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.date}: {self.occupied}/{self.capacity}"

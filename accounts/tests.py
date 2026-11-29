@@ -179,3 +179,257 @@ class PermissionClassTests(TestCase):
             self.assertEqual(self.client.get("/test-perm/tech/").status_code, exp_tech)
             self.assertEqual(self.client.get("/test-perm/auditor/").status_code, exp_aud)
             self.assertEqual(self.client.get("/test-perm/admin/").status_code, exp_admin)
+
+
+class UserAdminApiTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.admin = User.objects.create_user(
+            username="admin_main",
+            password="AdminPassword-1234",
+            role=User.Role.ADMIN,
+        )
+        self.auditor = User.objects.create_user(
+            username="auditor_one",
+            password="AuditorPassword-123",
+            role=User.Role.AUDITOR,
+        )
+        self.tech = User.objects.create_user(
+            username="tech_one",
+            password="TechPassword-1234",
+            role=User.Role.TECHNICIAN,
+        )
+
+    def _auth_as(self, user):
+        token, _ = Token.objects.get_or_create(user=user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+        return token
+
+    def test_non_admins_and_unauthenticated_rejected(self):
+        self.client.credentials()
+        self.assertEqual(self.client.get("/api/users/").status_code, 401)
+        self.assertEqual(self.client.post("/api/users/", {}, format="json").status_code, 401)
+        self.assertEqual(
+            self.client.patch(f"/api/users/{self.tech.id}/", {}, format="json").status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/users/{self.tech.id}/reset-password/", {}, format="json"
+            ).status_code,
+            401,
+        )
+
+        for non_admin in (self.tech, self.auditor):
+            self._auth_as(non_admin)
+            self.assertEqual(self.client.get("/api/users/").status_code, 403)
+            self.assertEqual(
+                self.client.post(
+                    "/api/users/",
+                    {
+                        "username": "new_user",
+                        "password": "ValidPassword123",
+                        "role": "AUDITOR",
+                    },
+                    format="json",
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.patch(
+                    f"/api/users/{self.tech.id}/",
+                    {"is_active": False},
+                    format="json",
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.post(
+                    f"/api/users/{self.tech.id}/reset-password/",
+                    {"password": "NewValidPassword123"},
+                    format="json",
+                ).status_code,
+                403,
+            )
+
+    def test_create_and_list_users_never_exposes_passwords(self):
+        self._auth_as(self.admin)
+
+        created = self.client.post(
+            "/api/users/",
+            {
+                "username": "  fresh_tech  ",
+                "password": "FreshPassword-1234",
+                "role": "TECHNICIAN",
+            },
+            format="json",
+        )
+        self.assertEqual(created.status_code, 201)
+        body = created.json()
+        self.assertEqual(body["username"], "fresh_tech")
+        self.assertEqual(body["role"], "TECHNICIAN")
+        self.assertTrue(body["is_active"])
+        self.assertNotIn("password", body)
+
+        listed = self.client.get("/api/users/")
+        self.assertEqual(listed.status_code, 200)
+        for row in listed.json():
+            self.assertNotIn("password", row)
+
+        # Created user can log in
+        self.client.credentials()
+        login = self.client.post(
+            "/api/auth/login/",
+            {"username": "fresh_tech", "password": "FreshPassword-1234"},
+            format="json",
+        )
+        self.assertEqual(login.status_code, 200)
+
+    def test_create_and_update_validation_failures(self):
+        self._auth_as(self.admin)
+
+        bad_creates = [
+            {"username": "   ", "password": "ValidPassword123", "role": "AUDITOR"},
+            {"username": "tech_one", "password": "ValidPassword123", "role": "AUDITOR"},
+            {"username": "u" * 151, "password": "ValidPassword123", "role": "AUDITOR"},
+            {"username": "u1", "password": "short11char", "role": "AUDITOR"},
+            {"username": "u2", "password": "x" * 129, "role": "AUDITOR"},
+            {"username": "u3", "password": "has space 1234", "role": "AUDITOR"},
+            {"username": "u4", "password": "ValidPassword123", "role": "ADMIN"},
+            {"username": "u5", "password": "ValidPassword123", "role": "MANAGER"},
+        ]
+        for payload in bad_creates:
+            resp = self.client.post("/api/users/", payload, format="json")
+            self.assertEqual(resp.status_code, 400, payload)
+            self.assertEqual(resp.json()["code"], "validation_error")
+
+        bad_patch = self.client.patch(
+            f"/api/users/{self.tech.id}/",
+            {"role": "ADMIN"},
+            format="json",
+        )
+        self.assertEqual(bad_patch.status_code, 400)
+
+        bad_active = self.client.patch(
+            f"/api/users/{self.tech.id}/",
+            {"is_active": "false"},
+            format="json",
+        )
+        self.assertEqual(bad_active.status_code, 400)
+
+        self.assertEqual(
+            self.client.patch(
+                "/api/users/999999/", {"is_active": False}, format="json"
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/users/999999/reset-password/",
+                {"password": "ValidPassword123"},
+                format="json",
+            ).status_code,
+            404,
+        )
+
+    def test_last_active_admin_cannot_be_deactivated_or_demoted(self):
+        self._auth_as(self.admin)
+
+        deact = self.client.patch(
+            f"/api/users/{self.admin.id}/",
+            {"is_active": False},
+            format="json",
+        )
+        self.assertEqual(deact.status_code, 409)
+        self.assertEqual(deact.json()["code"], "last_admin_protected")
+
+        demote = self.client.patch(
+            f"/api/users/{self.admin.id}/",
+            {"role": "AUDITOR"},
+            format="json",
+        )
+        self.assertEqual(demote.status_code, 409)
+        self.assertEqual(demote.json()["code"], "last_admin_protected")
+
+        self.admin.refresh_from_db()
+        self.assertTrue(self.admin.is_active)
+        self.assertEqual(self.admin.role, User.Role.ADMIN)
+
+        # With a second active admin, the first can be demoted/deactivated
+        User.objects.create_user(
+            username="admin_backup",
+            password="BackupAdminPass123",
+            role=User.Role.ADMIN,
+        )
+        ok_demote = self.client.patch(
+            f"/api/users/{self.admin.id}/",
+            {"role": "AUDITOR"},
+            format="json",
+        )
+        self.assertEqual(ok_demote.status_code, 200)
+
+    def test_token_revoked_on_deactivation_role_change_and_password_reset(self):
+        # 1. Deactivation revokes token and blocks login
+        tech_token = self._auth_as(self.tech)
+        self._auth_as(self.admin)
+        self.assertEqual(
+            self.client.patch(
+                f"/api/users/{self.tech.id}/", {"is_active": False}, format="json"
+            ).status_code,
+            200,
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {tech_token.key}")
+        self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
+
+        self.client.credentials()
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login/",
+                {"username": "tech_one", "password": "TechPassword-1234"},
+                format="json",
+            ).status_code,
+            401,
+        )
+
+        # 2. Role change revokes token
+        aud_token = self._auth_as(self.auditor)
+        self._auth_as(self.admin)
+        self.assertEqual(
+            self.client.patch(
+                f"/api/users/{self.auditor.id}/",
+                {"role": "TECHNICIAN"},
+                format="json",
+            ).status_code,
+            200,
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {aud_token.key}")
+        self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
+
+        # 3. Password reset revokes token and updates login password
+        aud_token_2 = self._auth_as(self.auditor)
+        self._auth_as(self.admin)
+        reset = self.client.post(
+            f"/api/users/{self.auditor.id}/reset-password/",
+            {"password": "ResetPassword-9999"},
+            format="json",
+        )
+        self.assertEqual(reset.status_code, 200)
+        self.assertNotIn("password", reset.json())
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {aud_token_2.key}")
+        self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
+
+        self.client.credentials()
+        old_login = self.client.post(
+            "/api/auth/login/",
+            {"username": "auditor_one", "password": "AuditorPassword-123"},
+            format="json",
+        )
+        self.assertEqual(old_login.status_code, 401)
+
+        new_login = self.client.post(
+            "/api/auth/login/",
+            {"username": "auditor_one", "password": "ResetPassword-9999"},
+            format="json",
+        )
+        self.assertEqual(new_login.status_code, 200)

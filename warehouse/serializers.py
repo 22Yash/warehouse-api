@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from .models import Pallet
+from .models import Pallet, Shuttle, StockMovement
 
 
 class StrictTextField(serializers.Field):
@@ -91,3 +91,46 @@ class PalletDetailSerializer(serializers.ModelSerializer):
 
     def get_unloaded_by(self, obj: Pallet) -> str | None:
         return obj.unloaded_by.username if obj.unloaded_by else None
+
+
+class ShuttleSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Shuttle
+        fields = ["id", "identifier", "status", "battery_percent", "updated_at"]
+
+
+class DashboardPalletSerializer(serializers.ModelSerializer):
+    location = serializers.CharField(source="location.code", read_only=True)
+    loaded_by = serializers.CharField(source="loaded_by.username", read_only=True)
+
+    class Meta:
+        model = Pallet
+        fields = [
+            "id",
+            "pallet_number",
+            "barcode",
+            "product_name",
+            "quantity",
+            "location",
+            "loaded_at",
+            "loaded_by",
+        ]
+
+
+class StockMovementSerializer(serializers.ModelSerializer):
+    pallet_number = serializers.CharField(source="pallet.pallet_number", read_only=True)
+    from_location = serializers.CharField(source="from_location.code", read_only=True)
+    to_location = serializers.CharField(source="to_location.code", read_only=True)
+    performed_by = serializers.CharField(source="performed_by.username", read_only=True)
+
+    class Meta:
+        model = StockMovement
+        fields = [
+            "id",
+            "pallet_number",
+            "action",
+            "from_location",
+            "to_location",
+            "performed_by",
+            "performed_at",
+        ]

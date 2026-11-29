@@ -7,7 +7,22 @@ from rest_framework.views import APIView
 
 from config.errors import error_response
 
-from .serializers import LoginSerializer, UserSummarySerializer
+from .models import User
+from .permissions import IsAdminRole
+from .serializers import (
+    LoginSerializer,
+    ResetPasswordSerializer,
+    UserAdminListSerializer,
+    UserCreateSerializer,
+    UserSummarySerializer,
+    UserUpdateSerializer,
+)
+from .services import (
+    AccountServiceError,
+    create_managed_user,
+    reset_managed_user_password,
+    update_managed_user,
+)
 
 
 class LoginView(APIView):
@@ -49,5 +64,94 @@ class MeView(APIView):
     def get(self, request):
         return Response(
             UserSummarySerializer(request.user).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class UserListCreateView(APIView):
+    permission_classes = [IsAdminRole]
+
+    def get(self, request):
+        users = User.objects.order_by("id")
+        return Response(
+            UserAdminListSerializer(users, many=True).data,
+            status=status.HTTP_200_OK,
+        )
+
+    def post(self, request):
+        serializer = UserCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        try:
+            user = create_managed_user(
+                username=data["username"],
+                password=data["password"],
+                role=data["role"],
+            )
+        except AccountServiceError as err:
+            return error_response(
+                code=err.code,
+                message=err.message,
+                status_code=err.status_code,
+                fields=err.fields,
+            )
+
+        return Response(
+            UserAdminListSerializer(user).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class UserUpdateView(APIView):
+    permission_classes = [IsAdminRole]
+
+    def patch(self, request, user_id: int):
+        serializer = UserUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        try:
+            user = update_managed_user(
+                user_id=user_id,
+                role=data.get("role"),
+                is_active=data.get("is_active"),
+            )
+        except AccountServiceError as err:
+            return error_response(
+                code=err.code,
+                message=err.message,
+                status_code=err.status_code,
+                fields=err.fields,
+            )
+
+        return Response(
+            UserAdminListSerializer(user).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class UserResetPasswordView(APIView):
+    permission_classes = [IsAdminRole]
+
+    def post(self, request, user_id: int):
+        serializer = ResetPasswordSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            user = reset_managed_user_password(
+                user_id=user_id,
+                password=serializer.validated_data["password"],
+            )
+        except AccountServiceError as err:
+            return error_response(
+                code=err.code,
+                message=err.message,
+                status_code=err.status_code,
+                fields=err.fields,
+            )
+
+        return Response(
+            UserAdminListSerializer(user).data,
             status=status.HTTP_200_OK,
         )

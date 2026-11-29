@@ -3,8 +3,10 @@ Django settings for config project.
 """
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
 
+import dj_database_url
 from django.core.management.utils import get_random_secret_key
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -20,6 +22,29 @@ def _env_bool(name: str, default: bool = False) -> bool:
 def _env_list(name: str, default: str = "") -> list[str]:
     raw = os.environ.get(name, default)
     return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def build_databases(environ: Mapping[str, str], base_dir: Path) -> dict:
+    """Use PostgreSQL when DATABASE_URL is set; otherwise fall back to SQLite."""
+    database_url = environ.get("DATABASE_URL", "").strip()
+    if database_url:
+        return {
+            "default": dj_database_url.parse(
+                database_url,
+                conn_max_age=600,
+                conn_health_checks=True,
+            )
+        }
+
+    sqlite_raw = environ.get("SQLITE_PATH", "").strip()
+    sqlite_path = Path(sqlite_raw) if sqlite_raw else base_dir / "db.sqlite3"
+    sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+    return {
+        "default": {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": sqlite_path,
+        }
+    }
 
 
 # Fallback avoids breaking local migrate/setup commands when SECRET_KEY is not set;
@@ -78,15 +103,7 @@ TEMPLATES = [
 
 WSGI_APPLICATION = "config.wsgi.application"
 
-SQLITE_PATH = Path(os.environ.get("SQLITE_PATH", str(BASE_DIR / "db.sqlite3")))
-SQLITE_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.sqlite3",
-        "NAME": SQLITE_PATH,
-    }
-}
+DATABASES = build_databases(os.environ, BASE_DIR)
 
 AUTH_PASSWORD_VALIDATORS = [
     {

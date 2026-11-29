@@ -1,7 +1,10 @@
+from datetime import datetime, time, timedelta
+
 from django.db import IntegrityError, transaction
+from django.db.models import Count, Q, Sum
 from django.utils import timezone
 
-from warehouse.models import Location, Pallet, StockMovement
+from warehouse.models import DailyOccupancy, Location, Pallet, StockMovement
 
 
 class ServiceError(Exception):
@@ -230,3 +233,82 @@ def unload_pallet(*, user, pallet_id: int, location_code: str) -> Pallet:
         message=f"This pallet is no longer at {location.code} (currently at {current_loc}).",
         status_code=409,
     )
+
+
+def get_dashboard_summary() -> dict:
+    capacity = Location.objects.filter(is_transfer_point=False).count()
+    in_stock = Pallet.objects.filter(status=Pallet.Status.IN_STOCK)
+    agg = in_stock.aggregate(
+        total_pallets=Count("id"),
+        total_quantity=Sum("quantity"),
+    )
+    occupied = agg["total_pallets"] or 0
+    free = max(0, capacity - occupied)
+    occupancy_percent = round((occupied / capacity) * 100, 1) if capacity else 0.0
+    oldest = in_stock.order_by("loaded_at", "id").values("pallet_number", "loaded_at").first()
+
+    return {
+        "occupied": occupied,
+        "free": free,
+        "capacity": capacity,
+        "occupancy_percent": occupancy_percent,
+        "total_pallets": occupied,
+        "total_quantity": agg["total_quantity"] or 0,
+        "oldest_pallet": (
+            {
+                "pallet_number": oldest["pallet_number"],
+                "loaded_at": oldest["loaded_at"],
+            }
+            if oldest
+            else None
+        ),
+    }
+
+
+def get_dashboard_history() -> list[dict]:
+    today = timezone.localdate()
+    capacity = Location.objects.filter(is_transfer_point=False).count()
+    past_dates = [today - timedelta(days=offset) for offset in range(6, 0, -1)]
+    seeded_by_date = {
+        row.date: row for row in DailyOccupancy.objects.filter(date__in=past_dates)
+    }
+    tz = timezone.get_current_timezone()
+
+    points: list[dict] = []
+    for day in past_dates:
+        seeded = seeded_by_date.get(day)
+        if seeded is not None:
+            occupied = seeded.occupied
+            day_capacity = seeded.capacity
+            source = "seeded"
+        else:
+            end_of_day = timezone.make_aware(datetime.combine(day, time.max), tz)
+            occupied = (
+                Pallet.objects.filter(loaded_at__lte=end_of_day)
+                .filter(Q(unloaded_at__isnull=True) | Q(unloaded_at__gt=end_of_day))
+                .count()
+            )
+            day_capacity = capacity
+            source = "computed"
+
+        points.append(
+            {
+                "date": day.isoformat(),
+                "occupied": occupied,
+                "free": max(0, day_capacity - occupied),
+                "capacity": day_capacity,
+                "source": source,
+            }
+        )
+
+    live_occupied = Pallet.objects.filter(status=Pallet.Status.IN_STOCK).count()
+    points.append(
+        {
+            "date": today.isoformat(),
+            "occupied": live_occupied,
+            "free": max(0, capacity - live_occupied),
+            "capacity": capacity,
+            "source": "live",
+        }
+    )
+    return points

@@ -4,17 +4,26 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.permissions import IsTechnicianOrAdmin
+from accounts.permissions import IsAuditorOrAdmin, IsTechnicianOrAdmin
 from config.errors import error_response
 
-from .models import Location, Pallet
+from .models import Location, Pallet, Shuttle, StockMovement
 from .serializers import (
+    DashboardPalletSerializer,
     LoadPalletSerializer,
     PalletDetailSerializer,
     PalletSummarySerializer,
+    ShuttleSerializer,
+    StockMovementSerializer,
     UnloadPalletSerializer,
 )
-from .services import ServiceError, load_pallet, unload_pallet
+from .services import (
+    ServiceError,
+    get_dashboard_history,
+    get_dashboard_summary,
+    load_pallet,
+    unload_pallet,
+)
 
 
 class HealthView(APIView):
@@ -142,5 +151,61 @@ class PalletUnloadView(APIView):
 
         return Response(
             PalletDetailSerializer(pallet).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class ShuttleListView(APIView):
+    """Read-only shuttle status list accessible to all authenticated roles."""
+
+    def get(self, request):
+        shuttles = Shuttle.objects.order_by("identifier")
+        return Response(
+            ShuttleSerializer(shuttles, many=True).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class DashboardSummaryView(APIView):
+    permission_classes = [IsAuditorOrAdmin]
+
+    def get(self, request):
+        return Response(get_dashboard_summary(), status=status.HTTP_200_OK)
+
+
+class DashboardHistoryView(APIView):
+    permission_classes = [IsAuditorOrAdmin]
+
+    def get(self, request):
+        return Response(get_dashboard_history(), status=status.HTTP_200_OK)
+
+
+class DashboardPalletsView(APIView):
+    permission_classes = [IsAuditorOrAdmin]
+
+    def get(self, request):
+        pallets = (
+            Pallet.objects.filter(status=Pallet.Status.IN_STOCK)
+            .select_related("location", "loaded_by")
+            .order_by("location__row", "location__column", "id")
+        )
+        return Response(
+            DashboardPalletSerializer(pallets, many=True).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class DashboardActivityView(APIView):
+    permission_classes = [IsAuditorOrAdmin]
+
+    def get(self, request):
+        movements = (
+            StockMovement.objects.select_related(
+                "pallet", "from_location", "to_location", "performed_by"
+            )
+            .order_by("-performed_at", "-id")[:10]
+        )
+        return Response(
+            StockMovementSerializer(movements, many=True).data,
             status=status.HTTP_200_OK,
         )

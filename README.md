@@ -23,7 +23,8 @@ See `.env.example` for placeholders:
 - `DEBUG` (defaults to `False`; set `True` locally if needed; Django `/admin/` is mounted only when `DEBUG=True`)
 - `DJANGO_ALLOWED_HOSTS` (defaults to `127.0.0.1,localhost`)
 - `CORS_ALLOWED_ORIGINS` (comma-separated origins, e.g. `http://localhost:5173`)
-- `SQLITE_PATH` (defaults to `db.sqlite3` at the repo root; missing parent directories are created automatically)
+- `SQLITE_PATH` (used when `DATABASE_URL` is unset; defaults to `db.sqlite3` at the repo root, auto-creating missing parent directories)
+- `DATABASE_URL` (for hosted PostgreSQL deployment only; leave unset locally so SQLite via `SQLITE_PATH` is used)
 
 ## Database Migration and Run (Local with `DEBUG=True`)
 
@@ -37,5 +38,3 @@ python manage.py runserver 127.0.0.1:8000 --noreload
 ## Evaluator Configuration (`evaluation.json`)
 
 `evaluation.json` configures evaluator environment variables (`DJANGO_ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`), `ready_path` (`/health/`), and `setup_commands` (`python manage.py seed_demo`).
-
-> **Pending note:** `python manage.py seed_demo` currently seeds the three demo users from `EVAL_*` variables, all 25 locations (`A1`–`E5`), and 5 initial sample pallets (only when the pallet table is empty); shuttle and 7-day history seeding will be added in later tickets.
