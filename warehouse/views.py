@@ -1,6 +1,6 @@
 from django.db import DatabaseError, connection
 from rest_framework import status
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -48,6 +48,8 @@ class HealthView(APIView):
 class LocationListView(APIView):
     """Return all 25 grid cells ordered row-major (row, column) with derived occupancy."""
 
+    permission_classes = [IsAuthenticated]
+
     def get(self, request):
         locations = list(Location.objects.order_by("row", "column"))
         in_stock_pallets = Pallet.objects.filter(status=Pallet.Status.IN_STOCK)
@@ -77,6 +79,8 @@ class LocationListView(APIView):
 
 class PalletDetailView(APIView):
     """Return full details for a pallet by id."""
+
+    permission_classes = [IsAuthenticated]
 
     def get(self, request, pallet_id: int):
         pallet = (
@@ -157,6 +161,8 @@ class PalletUnloadView(APIView):
 
 class ShuttleListView(APIView):
     """Read-only shuttle status list accessible to all authenticated roles."""
+
+    permission_classes = [IsAuthenticated]
 
     def get(self, request):
         shuttles = Shuttle.objects.order_by("identifier")

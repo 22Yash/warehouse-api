@@ -27,12 +27,39 @@ See `.env.example` for placeholders:
 - `DATABASE_URL` (for hosted PostgreSQL deployment only; leave unset locally so SQLite via `SQLITE_PATH` is used)
 - `TRUST_PROXY_SSL` (defaults to `False`; set `true` behind Render's TLS proxy so `SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")` is enabled)
 
-## Database Migration and Run (Local with `DEBUG=True`)
+## Database Migration, Demo Seed, and Run (Local with `DEBUG=True`)
+
+Run commands in this order: `migrate` -> `seed_demo` -> `runserver`. `python manage.py seed_demo` requires all six `EVAL_*` environment variables (`EVAL_ADMIN_USERNAME`, `EVAL_ADMIN_PASSWORD`, `EVAL_AUDITOR_USERNAME`, `EVAL_AUDITOR_PASSWORD`, `EVAL_TECHNICIAN_USERNAME`, `EVAL_TECHNICIAN_PASSWORD`) and fails fast if any is missing or blank.
+
+**PowerShell:**
 
 ```powershell
 $env:DEBUG = "True"
 $env:SECRET_KEY = "local-dev-only-secret-key"
+$env:EVAL_ADMIN_USERNAME = "<admin-username>"
+$env:EVAL_ADMIN_PASSWORD = "<admin-password>"
+$env:EVAL_AUDITOR_USERNAME = "<auditor-username>"
+$env:EVAL_AUDITOR_PASSWORD = "<auditor-password>"
+$env:EVAL_TECHNICIAN_USERNAME = "<technician-username>"
+$env:EVAL_TECHNICIAN_PASSWORD = "<technician-password>"
 python manage.py migrate --noinput
+python manage.py seed_demo
+python manage.py runserver 127.0.0.1:8000 --noreload
+```
+
+**bash:**
+
+```bash
+export DEBUG="True"
+export SECRET_KEY="local-dev-only-secret-key"
+export EVAL_ADMIN_USERNAME="<admin-username>"
+export EVAL_ADMIN_PASSWORD="<admin-password>"
+export EVAL_AUDITOR_USERNAME="<auditor-username>"
+export EVAL_AUDITOR_PASSWORD="<auditor-password>"
+export EVAL_TECHNICIAN_USERNAME="<technician-username>"
+export EVAL_TECHNICIAN_PASSWORD="<technician-password>"
+python manage.py migrate --noinput
+python manage.py seed_demo
 python manage.py runserver 127.0.0.1:8000 --noreload
 ```
 
